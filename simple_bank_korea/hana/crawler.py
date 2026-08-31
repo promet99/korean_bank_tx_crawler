@@ -16,12 +16,12 @@ from dateutil import parser
 from PIL import Image, ImageChops
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from webdriver_manager.chrome import ChromeDriverManager
+
+from ..browser import create_chrome_driver
 
 HANA_URL = 'https://www.kebhana.com/flex/quick/quickService.do?subMenu=1'
 HANA_XHR_URL = '/quick_service/inquiryAcct02_01.do'
@@ -40,6 +40,11 @@ class _DigiKey(TypedDict):
     diff: float
 
 
+_ACCOUNT_TEMPLATE_FILES = {
+    **{str(digit): f'{digit + 1}.png' for digit in range(1, 9)},
+    '9': '0.png',
+}
+
 
 def rmsdiff(im1: Image.Image, im2: Image.Image) -> float:
     im1 = im1.convert('RGBA')
@@ -55,6 +60,16 @@ def _load_digit_templates(assets_dir: str) -> Dict[str, Image.Image]:
     return {
         str(digit): Image.open(os.path.join(assets_dir, f'{digit}.png'))
         for digit in range(10)
+    }
+
+
+def _load_account_digit_templates(assets_dir: str) -> Dict[str, Image.Image]:
+    # The bundled account-keypad assets are shifted by one filename and do not
+    # include zero. Zero is identified from the live keypad in
+    # _build_account_digit_map.
+    return {
+        digit: Image.open(os.path.join(assets_dir, filename))
+        for digit, filename in _ACCOUNT_TEMPLATE_FILES.items()
     }
 
 
@@ -83,11 +98,62 @@ def _build_digit_map(
                 best_digit = digit
                 best_diff = diff
 
-        if best_digit is not None and best_diff < threshold and best_digit not in digit_map:
+        previous = digit_map.get(best_digit) if best_digit is not None else None
+        if (
+            best_digit is not None
+            and best_diff < threshold
+            and (previous is None or best_diff < previous['diff'])
+        ):
             digit_map[best_digit] = {
                 'center_x': (left + right) / 2.0,
                 'center_y': (top + bottom) / 2.0,
                 'diff': best_diff,
+            }
+
+    return digit_map
+
+
+def _build_account_digit_map(
+    keypad_img: Image.Image,
+    keys: List[Dict[str, Any]],
+    templates: Dict[str, Image.Image],
+    threshold: float,
+) -> Dict[str, _DigiKey]:
+    digit_map = _build_digit_map(keypad_img, keys, templates, threshold)
+    if '0' in digit_map or not set('123456789').issubset(digit_map):
+        return digit_map
+
+    used_centers = {
+        (key['center_x'], key['center_y'])
+        for key in digit_map.values()
+    }
+    digit_row_y = next(iter(digit_map.values()))['center_y']
+    zero_candidates = []
+
+    for key in keys:
+        if key.get('name'):
+            continue
+
+        left = min(key['xpoints'])
+        right = max(key['xpoints'])
+        top = min(key['ypoints'])
+        bottom = max(key['ypoints'])
+        center_x = (left + right) / 2.0
+        center_y = (top + bottom) / 2.0
+        if center_y != digit_row_y or (center_x, center_y) in used_centers:
+            continue
+
+        crop = keypad_img.crop((left, top, right, bottom))
+        diff = min(rmsdiff(crop, template) for template in templates.values())
+        zero_candidates.append((diff, center_x, center_y))
+
+    if zero_candidates:
+        diff, center_x, center_y = min(zero_candidates)
+        if diff < threshold:
+            digit_map['0'] = {
+                'center_x': center_x,
+                'center_y': center_y,
+                'diff': diff,
             }
 
     return digit_map
@@ -140,7 +206,7 @@ def _enter_account_number(
     image_el = driver.find_element(By.CSS_SELECTOR, '#Tk_acctNo_layout #imgTwinLower')
     keypad_img = Image.open(BytesIO(image_el.screenshot_as_png))
     keys = driver.execute_script('return window.transkey.Tk_acctNo.keys;')
-    digit_map = _build_digit_map(keypad_img, keys, templates, threshold=20)
+    digit_map = _build_account_digit_map(keypad_img, keys, templates, threshold=20)
     _click_transkey_chars(driver, image_el, digit_map, bank_num)
     _close_transkey(driver, 'Tk_acctNo')
 
@@ -204,6 +270,22 @@ def _compute_hana_account_type(bank_num: str | int) -> str:
     if len(acct_no) == 14 and acct_no[12:14] == '38':
         return '20'
     return '09'
+
+
+def _get_inquiry_start_date(
+    end_dt: datetime.datetime,
+    days: int,
+    minimum_date: str,
+) -> datetime.datetime:
+    if days < 0:
+        raise ValueError('days must be zero or greater.')
+
+    requested_start = end_dt - datetime.timedelta(days=days)
+    if not minimum_date:
+        return requested_start
+
+    minimum_start = datetime.datetime.strptime(minimum_date, '%Y-%m-%d')
+    return max(requested_start, minimum_start)
 
 
 def _install_xhr_capture(driver: webdriver.Chrome) -> None:
@@ -381,7 +463,7 @@ def get_transactions(
     days = int(days)
 
     current_dir = os.path.dirname(os.path.abspath(__file__))
-    account_templates = _load_digit_templates(os.path.join(current_dir, 'assets', 'account'))
+    account_templates = _load_account_digit_templates(os.path.join(current_dir, 'assets', 'account'))
     numeric_templates = _load_digit_templates(os.path.join(current_dir, 'assets', 'numeric'))
 
     chrome_options = Options()
@@ -391,12 +473,7 @@ def get_transactions(
     chrome_options.add_argument('--no-sandbox')
     chrome_options.add_argument('--disable-dev-shm-usage')
 
-    brave_path = '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'
-    if os.path.exists(brave_path):
-        chrome_options.binary_location = brave_path
-
-    service = Service(ChromeDriverManager(chrome_type='brave').install())
-    driver = webdriver.Chrome(service=service, options=chrome_options)
+    driver = create_chrome_driver(chrome_options)
 
     try:
         driver.get(HANA_URL)
@@ -418,8 +495,8 @@ def get_transactions(
             )
 
         end_dt = datetime.datetime.now()
-        max_span = 730
-        start_dt = end_dt - datetime.timedelta(days=min(days, max_span))
+        minimum_date = driver.find_element(By.ID, 'inqMinDt').get_attribute('value') or ''
+        start_dt = _get_inquiry_start_date(end_dt, days, minimum_date)
         driver.execute_script(
             '''
             document.getElementById('inqStrDt').value = arguments[0];
