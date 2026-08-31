@@ -15,12 +15,12 @@ from dateutil import parser
 from PIL import Image, ImageChops
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
-from webdriver_manager.chrome import ChromeDriverManager
+
+from ..browser import create_chrome_driver
 
 
 class Transaction(TypedDict):
@@ -267,12 +267,7 @@ def get_transactions(
     chrome_options.add_argument('--no-sandbox')
     chrome_options.add_argument('--disable-dev-shm-usage')
 
-    brave_path = '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'
-    if os.path.exists(brave_path):
-        chrome_options.binary_location = brave_path
-
-    service = Service(ChromeDriverManager().install())
-    driver  = webdriver.Chrome(service=service, options=chrome_options)
+    driver = create_chrome_driver(chrome_options)
 
     try:
         driver.get('https://spib.wooribank.com/pib/Dream?withyou=CMSPD0010')
